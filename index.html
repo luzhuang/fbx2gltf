@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Galacean FBX → GLB 转换 & 验真工作台</title>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <h1>Galacean FBX → GLB 转换工作台</h1>
+          <p class="subtitle">纯浏览器本地计算 · 不上传任何模型资产 · 内置 <code>@galacean/engine@1.1.0-beta.17</code> 实时验真</p>
+        </div>
+        <div class="header-badges">
+          <span class="pill pill-accent">自动 4 骨骼权重</span>
+          <span class="pill">稠密化 Morph Targets</span>
+          <span class="pill">清理废弃 Skin / 修骨骼根</span>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="left-pane">
+          <div id="dropzone" class="dropzone" tabindex="0">
+            <div class="drop-icon">3D</div>
+            <div class="drop-title">把 .fbx / 贴图 / .glb 或整个文件夹拖到这里</div>
+            <div class="drop-desc">
+              支持多文件批量转换；如果模型带外部贴图（如 PNG/JPG），请把贴图一起拖进来。<br />
+              也可以直接拖入已有的 <code>.glb</code> 文件做 Galacean 1.1.x 兼容修复。
+            </div>
+            <div class="drop-actions">
+              <button id="btnPickFiles" type="button" class="btn btn-primary">选择文件 (.fbx / .glb / 贴图)</button>
+              <button id="btnPickFolder" type="button" class="btn">选择文件夹</button>
+            </div>
+            <input id="inputFiles" type="file" multiple accept=".fbx,.glb,.png,.jpg,.jpeg,.webp" hidden />
+            <input id="inputFolder" type="file" webkitdirectory multiple hidden />
+          </div>
+
+          <div class="queue-header">
+            <div class="queue-title">
+              <span>转换队列</span>
+              <span id="queueStats" class="muted">暂无文件</span>
+            </div>
+            <div class="queue-actions">
+              <button id="btnDownloadAll" type="button" class="btn btn-primary" disabled>打包下载全部 (.zip)</button>
+              <button id="btnClear" type="button" class="btn" disabled>清空</button>
+            </div>
+          </div>
+
+          <ul id="queueList" class="queue-list">
+            <li class="empty-hint">拖入模型后将自动开始转换，完成后可直接下载或点击“Galacean 预览”检验效果。</li>
+          </ul>
+        </section>
+
+        <section class="right-pane">
+          <div class="preview-header">
+            <div>
+              <h2>Galacean 1.1.0-beta.17 实时预览 & 验真</h2>
+              <div id="previewFileTitle" class="muted">尚未加载模型</div>
+            </div>
+            <div class="preview-header-right">
+              <span id="previewBadge" class="status-badge status-idle">未加载</span>
+              <button id="btnResetCamera" type="button" class="btn btn-sm" disabled>重置视角</button>
+            </div>
+          </div>
+
+          <div class="canvas-wrap">
+            <canvas id="previewCanvas"></canvas>
+            <div class="canvas-hint">左键拖拽旋转 · 右键/Shift 拖拽平移 · 滚轮缩放</div>
+            <div id="previewErrorBox" class="preview-error hidden"></div>
+          </div>
+
+          <div id="controlsPanel" class="controls-panel hidden">
+            <div id="animSection" class="control-block hidden">
+              <div class="control-title">骨骼动画播放</div>
+              <div class="anim-row">
+                <select id="animSelect" class="select"></select>
+                <button id="btnPlayPause" type="button" class="btn btn-sm">暂停</button>
+              </div>
+            </div>
+
+            <div id="blendShapeSection" class="control-block hidden">
+              <div class="control-title-row">
+                <span class="control-title">口型 / BlendShape 测试</span>
+                <button id="btnResetShapes" type="button" class="btn btn-sm">全部归零</button>
+              </div>
+              <div id="blendShapeList" class="shape-list"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
