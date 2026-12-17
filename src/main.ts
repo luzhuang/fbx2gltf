@@ -1,23 +1,22 @@
 import "./style.css";
 import { zipSync } from "fflate";
 import { convertFBXBytes } from "./fbx-convert";
-import { fixGLB, type FixStats, type GLBSummary } from "./glb-fix";
+import { fixGLB, type GLBOutput } from "./glb-fix";
 import { GalaceanPreview, type BlendShapeControl } from "./galacean-preview";
 
 const TEXTURE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp"]);
 
-interface QueueItem {
-  id: number;
+type InputFile = { file: File; path: string };
+type QueueItem = {
   srcName: string;
   outName: string;
   kind: "fbx" | "glb";
-  status: "pending" | "processing" | "done" | "error";
-  outBytes?: Uint8Array;
-  stats?: FixStats;
-  summary?: GLBSummary;
-  warnings?: string[];
-  errorMsg?: string;
-}
+  state:
+    | { status: "pending"; file: File; directory: string; textures: ReadonlyMap<string, File> }
+    | { status: "processing" }
+    | ({ status: "done"; warnings?: string[] } & GLBOutput)
+    | { status: "error"; message: string };
+};
 
 const dropzone = document.getElementById("dropzone") as HTMLElement;
 const inputFiles = document.getElementById("inputFiles") as HTMLInputElement;
@@ -43,30 +42,26 @@ const blendShapeList = document.getElementById("blendShapeList") as HTMLElement;
 const btnResetShapes = document.getElementById("btnResetShapes") as HTMLButtonElement;
 
 const preview = new GalaceanPreview(previewCanvas);
+window.addEventListener("pagehide", (event) => {
+  if (!event.persisted) preview.dispose();
+});
 const items: QueueItem[] = [];
-const queuedTasks: Array<{ item: QueueItem; file: File }> = [];
-const companionTextures = new Map<string, File>();
-let nextId = 1;
-let activePreviewId: number | null = null;
+let companionTextures = new Map<string, File>();
+let activePreview: QueueItem | null = null;
+let previewLoading = false;
 let activeBlendControls: BlendShapeControl[] = [];
 let processing = false;
 
 btnPickFiles.addEventListener("click", () => inputFiles.click());
 btnPickFolder.addEventListener("click", () => inputFolder.click());
 
-inputFiles.addEventListener("change", async () => {
-  if (inputFiles.files?.length) {
-    await enqueueFiles(Array.from(inputFiles.files));
-    inputFiles.value = "";
-  }
-});
-
-inputFolder.addEventListener("change", async () => {
-  if (inputFolder.files?.length) {
-    await enqueueFiles(Array.from(inputFolder.files));
-    inputFolder.value = "";
-  }
-});
+for (const input of [inputFiles, inputFolder]) {
+  input.addEventListener("change", () => {
+    const files = Array.from(input.files ?? [], (file) => ({ file, path: file.webkitRelativePath || file.name }));
+    input.value = "";
+    void enqueueFiles(files);
+  });
+}
 
 dropzone.addEventListener("dragover", (e) => {
   e.preventDefault();
@@ -90,20 +85,18 @@ dropzone.addEventListener("drop", async (e) => {
 
 btnClear.addEventListener("click", () => {
   items.length = 0;
-  queuedTasks.length = 0;
-  companionTextures.clear();
-  activePreviewId = null;
+  companionTextures = new Map();
+  activePreview = null;
+  preview.clear();
   renderQueue();
   resetPreviewUI();
 });
 
 btnDownloadAll.addEventListener("click", () => {
-  const doneItems = items.filter((it) => it.status === "done" && it.outBytes);
-  if (doneItems.length === 0) return;
-
   const filesMap: Record<string, Uint8Array> = {};
   const usedNames = new Set<string>();
-  for (const it of doneItems) {
+  for (const it of items) {
+    if (it.state.status !== "done") continue;
     let name = it.outName;
     if (usedNames.has(name)) {
       const stem = name.replace(/\.glb$/i, "");
@@ -112,7 +105,7 @@ btnDownloadAll.addEventListener("click", () => {
       name = `${stem}_${n}.glb`;
     }
     usedNames.add(name);
-    filesMap[name] = it.outBytes!;
+    filesMap[name] = it.state.bytes;
   }
   const zipped = zipSync(filesMap, { level: 0 });
   triggerDownload(new Blob([zipped as unknown as BlobPart], { type: "application/zip" }), "galacean-glb-models.zip");
@@ -135,7 +128,7 @@ btnPlayPause.addEventListener("click", () => {
 
 btnResetShapes.addEventListener("click", () => {
   for (const ctrl of activeBlendControls) {
-    ctrl.reset();
+    ctrl.applyWeight(0);
   }
   const sliders = blendShapeList.querySelectorAll<HTMLInputElement>("input[type='range']");
   sliders.forEach((s) => {
@@ -147,10 +140,10 @@ btnResetShapes.addEventListener("click", () => {
   });
 });
 
-async function collectDroppedFiles(dt: DataTransfer): Promise<File[]> {
+async function collectDroppedFiles(dt: DataTransfer): Promise<InputFile[]> {
   const dtItems = dt.items;
   if (!dtItems || dtItems.length === 0) {
-    return Array.from(dt.files);
+    return Array.from(dt.files, (file) => ({ file, path: file.name }));
   }
   const entries: FileSystemEntry[] = [];
   for (const item of Array.from(dtItems)) {
@@ -158,21 +151,21 @@ async function collectDroppedFiles(dt: DataTransfer): Promise<File[]> {
     if (entry) entries.push(entry);
   }
   if (entries.length === 0) {
-    return Array.from(dt.files);
+    return Array.from(dt.files, (file) => ({ file, path: file.name }));
   }
-  const out: File[] = [];
+  const out: InputFile[] = [];
   for (const entry of entries) {
     await walkEntry(entry, out);
   }
   return out;
 }
 
-async function walkEntry(entry: FileSystemEntry, out: File[]): Promise<void> {
+async function walkEntry(entry: FileSystemEntry, out: InputFile[]): Promise<void> {
   if (entry.isFile) {
     const file = await new Promise<File>((resolve, reject) => {
       (entry as FileSystemFileEntry).file(resolve, reject);
     });
-    out.push(file);
+    out.push({ file, path: entry.fullPath.slice(1) });
     return;
   }
   if (entry.isDirectory) {
@@ -189,78 +182,48 @@ async function walkEntry(entry: FileSystemEntry, out: File[]): Promise<void> {
   }
 }
 
-async function enqueueFiles(files: File[]): Promise<void> {
-  const modelFiles: Array<{ file: File; kind: "fbx" | "glb" }> = [];
-  for (const file of files) {
+async function enqueueFiles(files: InputFile[]): Promise<void> {
+  // A later batch must not replace textures of models waiting in the queue.
+  const models: Array<InputFile & { kind: "fbx" | "glb" }> = [];
+  let textures = companionTextures;
+  for (const { file, path } of files) {
     const ext = getExtLower(file.name);
-    if (ext === ".fbx") {
-      modelFiles.push({ file, kind: "fbx" });
-    } else if (ext === ".glb") {
-      modelFiles.push({ file, kind: "glb" });
+    const key = path.normalize().toLowerCase();
+    if (ext === ".fbx" || ext === ".glb") {
+      models.push({ file, path: key, kind: ext === ".fbx" ? "fbx" : "glb" });
     } else if (TEXTURE_EXTS.has(ext)) {
-      companionTextures.set(file.name.toLowerCase(), file);
+      if (textures === companionTextures) textures = new Map(companionTextures);
+      textures.set(key, file);
     }
   }
-
-  if (modelFiles.length === 0) {
-    renderQueue();
-    return;
+  companionTextures = textures;
+  for (const { file, path, kind } of models) {
+    const directory = path.slice(0, path.lastIndexOf("/") + 1);
+    items.push({
+      srcName: file.name,
+      outName: kind === "fbx" ? file.name.replace(/\.fbx$/i, ".glb") : file.name.replace(/\.glb$/i, "_fixed.glb"),
+      kind,
+      state: { status: "pending", file, directory, textures },
+    });
   }
-
-  for (const entry of modelFiles) {
-    const outName =
-      entry.kind === "fbx"
-        ? entry.file.name.replace(/\.fbx$/i, ".glb")
-        : entry.file.name.replace(/\.glb$/i, "_fixed.glb");
-    const item: QueueItem = {
-      id: nextId++,
-      srcName: entry.file.name,
-      outName,
-      kind: entry.kind,
-      status: "pending",
-    };
-    items.push(item);
-    queuedTasks.push({ item, file: entry.file });
-  }
-
   renderQueue();
-  await drainQueue();
-}
+  if (processing || !models.length) return;
 
-async function drainQueue(): Promise<void> {
-  if (processing) return;
   processing = true;
-  let autoPreviewItem: QueueItem | null = null;
-
   try {
-    while (queuedTasks.length > 0) {
-      const next = queuedTasks.shift()!;
-      const { item, file } = next;
-      if (!items.includes(item)) continue;
-      item.status = "processing";
+    while (true) {
+      const item = items.find((entry) => entry.state.status === "pending");
+      if (!item || item.state.status !== "pending") break;
+      const { file, directory, textures } = item.state;
+      item.state = { status: "processing" };
       renderQueue();
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        if (item.kind === "fbx") {
-          const res = await convertFBXBytes(bytes, companionTextures);
-          item.outBytes = res.bytes;
-          item.stats = res.stats;
-          item.summary = res.summary;
-          item.warnings = res.warnings;
-        } else {
-          const res = fixGLB(bytes);
-          item.outBytes = res.bytes;
-          item.stats = res.stats;
-          item.summary = res.summary;
-          item.warnings = [];
-        }
-        item.status = "done";
-        if (!autoPreviewItem) {
-          autoPreviewItem = item;
-        }
+        if (!items.includes(item)) continue;
+        const result = item.kind === "fbx" ? await convertFBXBytes(bytes, textures, directory) : fixGLB(bytes);
+        item.state = { status: "done", ...result };
       } catch (err) {
-        item.status = "error";
-        item.errorMsg = err instanceof Error ? err.message : String(err);
+        item.state = { status: "error", message: err instanceof Error ? err.message : String(err) };
       }
       renderQueue();
     }
@@ -268,31 +231,47 @@ async function drainQueue(): Promise<void> {
     processing = false;
   }
 
-  if (autoPreviewItem && activePreviewId === null && items.includes(autoPreviewItem)) {
-    await previewItem(autoPreviewItem);
+  if (!activePreview) {
+    const first = items.find((item) => item.state.status === "done");
+    if (first) await previewItem(first);
   }
 }
 
 async function previewItem(item: QueueItem): Promise<void> {
-  if (!item.outBytes) return;
-  activePreviewId = item.id;
+  activePreview = item;
   renderQueue();
-
+  preview.clear();
   previewFileTitle.textContent = item.outName;
   setPreviewBadge("status-loading", "正在加载进 Galacean 1.1.0-beta.17 ...");
   previewErrorBox.classList.add("hidden");
-  btnResetCamera.disabled = false;
+  btnResetCamera.disabled = true;
+  renderPreviewControls([], []);
 
+  // Serialize engine loads and coalesce clicks to the latest selection.
+  if (previewLoading) return;
+  previewLoading = true;
   try {
-    const report = await preview.loadGLB(item.outBytes);
-    setPreviewBadge("status-pass", `✅ Galacean 1.1.0-beta.17 加载通过 (${report.rendererCount} 渲染器)`);
-    renderPreviewControls(report.animations, report.blendShapes);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    setPreviewBadge("status-fail", "❌ Galacean 加载失败");
-    previewErrorBox.textContent = `报错详情：${msg}`;
-    previewErrorBox.classList.remove("hidden");
-    renderPreviewControls([], []);
+    while (activePreview?.state.status === "done") {
+      const selected: QueueItem = activePreview;
+      try {
+        const report = await preview.loadGLB(activePreview.state.bytes);
+        if (selected === activePreview) {
+          setPreviewBadge("status-pass", `✅ Galacean 1.1.0-beta.17 加载通过 (${report.rendererCount} 渲染器)`);
+          btnResetCamera.disabled = false;
+          renderPreviewControls(report.animations, report.blendShapes);
+          return;
+        }
+        preview.clear();
+      } catch (err) {
+        if (selected !== activePreview) continue;
+        setPreviewBadge("status-fail", "❌ Galacean 加载失败");
+        previewErrorBox.textContent = `报错详情：${err instanceof Error ? err.message : String(err)}`;
+        previewErrorBox.classList.remove("hidden");
+        return;
+      }
+    }
+  } finally {
+    previewLoading = false;
   }
 }
 
@@ -328,7 +307,7 @@ function renderPreviewControls(animations: string[], blendShapes: BlendShapeCont
 
     const valEl = document.createElement("span");
     valEl.className = "shape-val";
-    valEl.textContent = "0.00";
+    valEl.textContent = ctrl.initialWeight.toFixed(2);
     head.append(nameEl, valEl);
 
     const slider = document.createElement("input");
@@ -336,7 +315,7 @@ function renderPreviewControls(animations: string[], blendShapes: BlendShapeCont
     slider.min = "0";
     slider.max = "1";
     slider.step = "0.01";
-    slider.value = "0";
+    slider.value = String(ctrl.initialWeight);
     slider.addEventListener("input", () => {
       const v = Number(slider.value);
       valEl.textContent = v.toFixed(2);
@@ -362,8 +341,8 @@ function setPreviewBadge(cls: string, text: string): void {
 }
 
 function renderQueue(): void {
-  const doneCount = items.filter((it) => it.status === "done").length;
-  const errCount = items.filter((it) => it.status === "error").length;
+  const doneCount = items.filter((it) => it.state.status === "done").length;
+  const errCount = items.filter((it) => it.state.status === "error").length;
   const texCount = companionTextures.size;
 
   btnClear.disabled = items.length === 0 && texCount === 0;
@@ -385,8 +364,9 @@ function renderQueue(): void {
   }
 
   for (const item of items) {
+    const state = item.state;
     const li = document.createElement("li");
-    li.className = `queue-item${item.id === activePreviewId ? " active" : ""}`;
+    li.className = `queue-item${item === activePreview ? " active" : ""}`;
 
     const top = document.createElement("div");
     top.className = "item-top";
@@ -395,7 +375,7 @@ function renderQueue(): void {
     nameWrap.className = "item-name-wrap";
     const nameEl = document.createElement("span");
     nameEl.className = "item-name";
-    nameEl.textContent = item.status === "done" ? item.outName : item.srcName;
+    nameEl.textContent = state.status === "done" ? item.outName : item.srcName;
     nameEl.title = item.srcName;
     const tagEl = document.createElement("span");
     tagEl.className = "item-tag";
@@ -404,11 +384,11 @@ function renderQueue(): void {
 
     const actions = document.createElement("div");
     actions.className = "item-actions";
-    if (item.status === "done" && item.outBytes) {
+    if (state.status === "done") {
       const btnPrev = document.createElement("button");
       btnPrev.type = "button";
       btnPrev.className = "btn btn-sm";
-      btnPrev.textContent = item.id === activePreviewId ? "预览中" : "Galacean 预览";
+      btnPrev.textContent = item === activePreview ? "预览中" : "Galacean 预览";
       btnPrev.addEventListener("click", () => {
         void previewItem(item);
       });
@@ -418,7 +398,7 @@ function renderQueue(): void {
       btnDl.className = "btn btn-primary btn-sm";
       btnDl.textContent = "下载 .glb";
       btnDl.addEventListener("click", () => {
-        const blob = new Blob([item.outBytes! as unknown as BlobPart], { type: "model/gltf-binary" });
+        const blob = new Blob([state.bytes as unknown as BlobPart], { type: "model/gltf-binary" });
         triggerDownload(blob, item.outName);
       });
       actions.append(btnPrev, btnDl);
@@ -426,31 +406,35 @@ function renderQueue(): void {
       const stateEl = document.createElement("span");
       stateEl.className = "muted";
       stateEl.textContent =
-        item.status === "pending" ? "排队中" : item.status === "processing" ? "转换中..." : "转换失败";
+        state.status === "pending" ? "排队中" : state.status === "processing" ? "转换中..." : "转换失败";
       actions.appendChild(stateEl);
     }
     top.append(nameWrap, actions);
     li.appendChild(top);
 
-    if (item.status === "done" && item.summary && item.outBytes) {
+    if (state.status === "done") {
       const meta = document.createElement("div");
       meta.className = "item-meta";
       const animTxt =
-        item.summary.animations.length > 0
-          ? `${item.summary.animations.map((a) => a.name).join(", ")}`
+        state.summary.animations.length > 0
+          ? `${state.summary.animations.join(", ")}`
           : "无动画";
-      const bsTxt = item.summary.targetNames.length > 0 ? `${item.summary.targetNames.length} 个口型` : "无口型";
-      meta.textContent = `${formatSize(item.outBytes.byteLength)} · 网格 ${item.summary.meshes} · 蒙皮 ${item.summary.skins} · 动画 ${animTxt} · ${bsTxt}`;
+      const bsTxt = state.summary.targetCount > 0 ? `${state.summary.targetCount} 个口型` : "无口型";
+      meta.textContent = `${formatSize(state.bytes.byteLength)} · 网格 ${state.summary.meshes} · 蒙皮 ${state.summary.skins} · 动画 ${animTxt} · ${bsTxt}`;
       li.appendChild(meta);
 
       const badges = document.createElement("div");
       badges.className = "fix-badges";
-      if (item.stats && item.stats.prunedSkins > 0) badges.appendChild(makeBadge(`清理废弃蒙皮 ${item.stats.prunedSkins}`, "ok"));
-      if (item.stats && item.stats.fixedSkeletons > 0) badges.appendChild(makeBadge(`修正骨骼根 ${item.stats.fixedSkeletons}`, "ok"));
-      if (item.stats && item.stats.densifiedSparse > 0) badges.appendChild(makeBadge(`稠密化 sparse ${item.stats.densifiedSparse}`, "ok"));
-      if (!item.summary.hasSecondWeightSet) badges.appendChild(makeBadge("4 骨骼权重", "ok"));
-      if (item.warnings?.length) {
-        for (const w of item.warnings) {
+      if (state.stats.prunedSkins > 0) badges.appendChild(makeBadge(`清理废弃蒙皮 ${state.stats.prunedSkins}`, "ok"));
+      if (state.stats.fixedSkeletons > 0) badges.appendChild(makeBadge(`修正骨骼根 ${state.stats.fixedSkeletons}`, "ok"));
+      if (state.stats.densifiedSparse > 0) badges.appendChild(makeBadge(`稠密化 sparse ${state.stats.densifiedSparse}`, "ok"));
+      if (state.summary.skins) {
+        badges.appendChild(state.summary.hasSecondWeightSet
+          ? makeBadge("含额外骨骼权重", "warn")
+          : makeBadge("每顶点最多 4 根骨骼", "ok"));
+      }
+      if (state.warnings?.length) {
+        for (const w of state.warnings) {
           badges.appendChild(makeBadge(w, "warn"));
         }
       }
@@ -459,10 +443,10 @@ function renderQueue(): void {
       }
     }
 
-    if (item.status === "error" && item.errorMsg) {
+    if (state.status === "error") {
       const errEl = document.createElement("div");
       errEl.className = "item-error";
-      errEl.textContent = item.errorMsg;
+      errEl.textContent = state.message;
       li.appendChild(errEl);
     }
 

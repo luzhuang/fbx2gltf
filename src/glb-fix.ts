@@ -6,26 +6,18 @@ const CHUNK_BIN = 0x004e4942; // "BIN\0"
 const textDecoder = new TextDecoder("utf-8");
 const textEncoder = new TextEncoder();
 
-export interface FixStats {
+interface FixStats {
   prunedSkins: number;
   fixedSkeletons: number;
   densifiedSparse: number;
 }
 
-export interface AnimationSummary {
-  name: string;
-  channels: number;
-}
-
-export interface GLBSummary {
+interface GLBSummary {
   meshes: number;
   skins: number;
-  animations: AnimationSummary[];
-  targetNames: string[];
+  animations: string[];
+  targetCount: number;
   hasSecondWeightSet: boolean;
-  sparseRemaining: number;
-  missingBufferViews: number;
-  missingInverseBindMatrices: number;
 }
 
 export interface GLBOutput {
@@ -77,14 +69,17 @@ interface GLTFSkin {
   name?: string;
   inverseBindMatrices?: number;
   skeleton?: number;
-  joints?: number[];
+  joints: number[];
   [key: string]: unknown;
 }
 
 interface GLTFMesh {
+  weights?: number[];
   name?: string;
   primitives?: Array<{
     attributes?: Record<string, number>;
+    extensions?: Record<string, unknown>;
+    indices?: number;
     targets?: Array<Record<string, number>>;
     [key: string]: unknown;
   }>;
@@ -97,7 +92,6 @@ interface GLTFMesh {
 
 interface GLTFAnimation {
   name?: string;
-  channels?: unknown[];
   [key: string]: unknown;
 }
 
@@ -120,7 +114,7 @@ interface AccessorLayout {
   padded: boolean;
 }
 
-export interface ParsedGLB {
+interface ParsedGLB {
   root: GLTFJson;
   bin: Uint8Array;
   hadBin: boolean;
@@ -149,9 +143,6 @@ export function parseGLB(raw: Uint8Array): ParsedGLB {
   }
 
   let offset = 12;
-  if (offset + 8 > totalLen) {
-    throw new Error("Invalid GLB: missing JSON chunk header");
-  }
   const jsonLen = view.getUint32(offset, true);
   const jsonType = view.getUint32(offset + 4, true);
   offset += 8;
@@ -162,17 +153,17 @@ export function parseGLB(raw: Uint8Array): ParsedGLB {
   const root = JSON.parse(jsonText) as GLTFJson;
   offset += jsonLen;
 
-  let bin = new Uint8Array(0);
+  let bin: Uint8Array = new Uint8Array(0);
   let hadBin = false;
   while (offset + 8 <= totalLen) {
     const chunkLen = view.getUint32(offset, true);
     const chunkType = view.getUint32(offset + 4, true);
     offset += 8;
-    if (chunkLen < 0 || offset + chunkLen > totalLen) {
+    if (offset + chunkLen > totalLen) {
       throw new Error(`Invalid GLB: truncated chunk (${chunkLen} bytes)`);
     }
     if (chunkType === CHUNK_BIN && !hadBin) {
-      bin = raw.slice(offset, offset + chunkLen);
+      bin = raw.subarray(offset, offset + chunkLen);
       hadBin = true;
     }
     offset += chunkLen;
@@ -222,7 +213,7 @@ export function encodeGLB(root: GLTFJson, bin: Uint8Array, includeBin: boolean):
  * Repair a GLB buffer for Galacean Engine compatibility:
  * 1) prune unreferenced skins and remap node.skin,
  * 2) set each skin.skeleton to its joints' lowest common ancestor (LCA),
- * 3) densify sparse accessors so every accessor has a top-level bufferView.
+ * 3) materialize sparse data and implicit glTF defaults needed by Galacean.
  */
 export function fixGLB(raw: Uint8Array): GLBOutput {
   const { root, bin, hadBin } = parseGLB(raw);
@@ -233,23 +224,23 @@ export function fixGLB(raw: Uint8Array): GLBOutput {
   };
 
   fixSkinsAndSkeletons(root, stats);
-  const { binOut, modified: binModified } = densifySparseAccessors(root, bin, stats);
-
-  if (binModified) {
-    if (!Array.isArray(root.buffers) || root.buffers.length === 0) {
-      root.buffers = [{ byteLength: binOut.byteLength }];
-    } else {
-      root.buffers[0].byteLength = binOut.byteLength;
+  const binOut = materializeAccessors(root, bin, stats);
+  let modified = binOut !== bin || stats.prunedSkins > 0 || stats.fixedSkeletons > 0;
+  for (const mesh of root.meshes ?? []) {
+    // Galacean selects its morph-capable renderer only when weights are explicit.
+    const count = mesh.primitives?.[0]?.targets?.length;
+    if (count && !mesh.weights) {
+      mesh.weights = new Array(count).fill(0);
+      modified = true;
     }
   }
-
-  const bytes = encodeGLB(root, binOut, hadBin || binModified);
+  const bytes = modified ? encodeGLB(root, binOut, hadBin || binOut !== bin) : raw;
   const summary = summarizeGLTF(root);
   return { bytes, stats, summary };
 }
 
 function fixSkinsAndSkeletons(root: GLTFJson, stats: FixStats): void {
-  if (!Array.isArray(root.skins)) {
+  if (!root.skins?.length) {
     return;
   }
   const origSkins = root.skins;
@@ -274,9 +265,6 @@ function fixSkinsAndSkeletons(root: GLTFJson, stats: FixStats): void {
       continue;
     }
     const skin = origSkins[oldIdx];
-    if (skin.inverseBindMatrices === undefined || skin.inverseBindMatrices === null) {
-      throw new Error(`Referenced skin ${oldIdx} is missing inverseBindMatrices`);
-    }
     remap[oldIdx] = keptSkins.length;
     keptSkins.push(skin);
   }
@@ -361,24 +349,39 @@ function ancestorChain(idx: number, parent: number[]): number[] {
   return chain;
 }
 
-function densifySparseAccessors(
-  root: GLTFJson,
-  bin: Uint8Array,
-  stats: FixStats
-): { binOut: Uint8Array; modified: boolean } {
-  if (!Array.isArray(root.accessors)) {
-    return { binOut: bin, modified: false };
+function materializeAccessors(root: GLTFJson, bin: Uint8Array, stats: FixStats): Uint8Array {
+  const bvs = root.bufferViews ?? [];
+  const chunks: Uint8Array[] = [];
+  let cursor = bin.byteLength;
+  function append(data: Uint8Array, byteStride?: number): number {
+    const offset = Math.ceil(cursor / 4) * 4;
+    chunks.push(data);
+    cursor = offset + data.byteLength;
+    return bvs.push({ buffer: 0, byteOffset: offset, byteLength: data.byteLength, byteStride }) - 1;
   }
 
-  const bvs: GLTFBufferView[] = Array.isArray(root.bufferViews) ? root.bufferViews : [];
-  const appendedChunks: Uint8Array[] = [];
-  let cursor = bin.byteLength;
-  let modified = false;
+  const accessors = root.accessors ?? [];
+  for (const skin of root.skins ?? []) {
+    if (skin.inverseBindMatrices !== undefined) continue;
+    const count = skin.joints.length;
+    // glTF defaults to identity, but Galacean requires an explicit accessor.
+    const matrices = new Float32Array(16 * count);
+    for (let i = 0; i < matrices.length; i += 16) {
+      matrices[i] = matrices[i + 5] = matrices[i + 10] = matrices[i + 15] = 1;
+    }
+    skin.inverseBindMatrices = accessors.push({
+      bufferView: append(new Uint8Array(matrices.buffer)), componentType: 5126, count, type: "MAT4"
+    }) - 1;
+  }
 
-  for (let ai = 0; ai < root.accessors.length; ai++) {
-    const acc = root.accessors[ai];
+  for (let ai = 0; ai < accessors.length; ai++) {
+    const acc = accessors[ai];
     const sparse = acc.sparse;
-    if (!sparse) continue;
+    if (!sparse && acc.bufferView !== undefined) continue;
+    // Draco supplies its own indices and attributes in place of a bufferView.
+    if (!sparse && root.meshes?.some(mesh => mesh.primitives?.some(p =>
+      p.extensions?.KHR_draco_mesh_compression && (p.indices === ai || Object.values(p.attributes ?? {}).includes(ai))
+    ))) continue;
 
     const layout = getAccessorLayout(acc.componentType, acc.type);
     if (!layout) {
@@ -388,13 +391,28 @@ function densifySparseAccessors(
       throw new Error(`Accessor ${ai}: invalid count ${String(acc.count)}`);
     }
 
-    const dense = new Uint8Array(acc.count * layout.elemSize);
+    const vertex = layout.elemSize % 4 !== 0 && root.meshes?.some(mesh => mesh.primitives?.some(p =>
+      Object.values(p.attributes ?? {}).includes(ai) || p.targets?.some(target => Object.values(target).includes(ai))
+    ));
+    const stride = vertex ? Math.ceil(layout.elemSize / 4) * 4 : layout.elemSize;
+    const dense = new Uint8Array(acc.count * stride);
+    // Galacean fetches normalized RGB bytes/shorts as RGBA. The implicit
+    // alpha is one, so its fourth component must be filled before copying RGB.
+    if (vertex && acc.type === "VEC3" && acc.normalized &&
+        root.meshes?.some(mesh => mesh.primitives?.some(p => p.attributes?.COLOR_0 === ai))) {
+      for (let i = 0; i < dense.length; i += stride) dense.fill(255, i + layout.elemSize, i + stride);
+    }
+    const view = append(dense, vertex ? stride : undefined);
+    if (!sparse) {
+      acc.bufferView = view;
+      continue;
+    }
 
     // Copy baseline elements if a base bufferView exists.
     if (acc.bufferView !== undefined && acc.bufferView !== null) {
       const slice = resolveBVSlice(bvs, acc.bufferView, acc.byteOffset ?? 0, acc.count, layout.elemSize, bin.byteLength);
       for (let i = 0; i < acc.count; i++) {
-        copyElementBytes(dense, i * layout.elemSize, bin, slice.base + i * slice.stride, layout);
+        copyElementBytes(dense, i * stride, bin, slice.base + i * slice.stride, layout);
       }
     }
 
@@ -405,7 +423,7 @@ function densifySparseAccessors(
     const idxInfo = sparse.indices;
     const valInfo = sparse.values;
     const idxCompSize = componentByteSize(idxInfo.componentType);
-    if (idxCompSize === 0 || (idxInfo.componentType !== 5121 && idxInfo.componentType !== 5123 && idxInfo.componentType !== 5125)) {
+    if (idxInfo.componentType !== 5121 && idxInfo.componentType !== 5123 && idxInfo.componentType !== 5125) {
       throw new Error(`Accessor ${ai}: unsupported sparse index componentType ${idxInfo.componentType}`);
     }
 
@@ -423,56 +441,34 @@ function densifySparseAccessors(
       } else {
         elemIdx = binView.getUint32(iPos, true);
       }
-      if (elemIdx < 0 || elemIdx >= acc.count) {
+      if (elemIdx >= acc.count) {
         throw new Error(`Accessor ${ai}: sparse index ${elemIdx} out of range [0, ${acc.count})`);
       }
       const vPos = valSlice.base + k * valSlice.stride;
-      copyElementBytes(dense, elemIdx * layout.elemSize, bin, vPos, layout);
+      copyElementBytes(dense, elemIdx * stride, bin, vPos, layout);
     }
 
-    const alignPad = (4 - (cursor % 4)) % 4;
-    if (alignPad > 0) {
-      appendedChunks.push(new Uint8Array(alignPad));
-      cursor += alignPad;
-    }
-    const newOffset = cursor;
-    appendedChunks.push(dense);
-    cursor += dense.byteLength;
-
-    const newBVIdx = bvs.length;
-    bvs.push({
-      buffer: 0,
-      byteOffset: newOffset,
-      byteLength: dense.byteLength,
-    });
-
-    acc.bufferView = newBVIdx;
+    acc.bufferView = view;
     delete acc.byteOffset;
     delete acc.sparse;
     stats.densifiedSparse++;
-    modified = true;
   }
 
-  if (!modified) {
-    return { binOut: bin, modified: false };
-  }
-
+  if (!chunks.length) return bin;
+  if (root.buffers?.[0]?.uri !== undefined) throw new Error("请先将外部缓冲区打包到 GLB");
+  root.accessors = accessors;
   root.bufferViews = bvs;
-
-  const endPad = (4 - (cursor % 4)) % 4;
-  if (endPad > 0) {
-    appendedChunks.push(new Uint8Array(endPad));
-    cursor += endPad;
-  }
-
+  root.buffers ??= [];
+  root.buffers[0] = { ...root.buffers[0], byteLength: cursor };
   const binOut = new Uint8Array(cursor);
-  binOut.set(bin, 0);
-  let writeOff = bin.byteLength;
-  for (const chunk of appendedChunks) {
-    binOut.set(chunk, writeOff);
-    writeOff += chunk.byteLength;
+  binOut.set(bin);
+  let offset = bin.byteLength;
+  for (const chunk of chunks) {
+    offset = Math.ceil(offset / 4) * 4;
+    binOut.set(chunk, offset);
+    offset += chunk.byteLength;
   }
-  return { binOut, modified: true };
+  return binOut;
 }
 
 function componentByteSize(componentType: number): number {
@@ -578,51 +574,21 @@ function summarizeGLTF(root: GLTFJson): GLBSummary {
   const meshes = Array.isArray(root.meshes) ? root.meshes : [];
   const skins = Array.isArray(root.skins) ? root.skins : [];
   const animations = Array.isArray(root.animations) ? root.animations : [];
-  const accessors = Array.isArray(root.accessors) ? root.accessors : [];
-
-  const targetNames: string[] = [];
+  const names = new Set<string>();
   let hasSecondWeightSet = false;
   for (const mesh of meshes) {
-    if (Array.isArray(mesh.extras?.targetNames)) {
-      for (const tn of mesh.extras.targetNames) {
-        if (typeof tn === "string" && !targetNames.includes(tn)) {
-          targetNames.push(tn);
-        }
-      }
-    }
+    const count = mesh.primitives?.[0]?.targets?.length ?? 0;
+    for (let i = 0; i < count; i++) names.add(mesh.extras?.targetNames?.[i] || `blendShape${i}`);
     for (const prim of mesh.primitives ?? []) {
       const attrs = prim.attributes ?? {};
-      if ("JOINTS_1" in attrs || "WEIGHTS_1" in attrs) {
-        hasSecondWeightSet = true;
-      }
+      if ("JOINTS_1" in attrs || "WEIGHTS_1" in attrs) hasSecondWeightSet = true;
     }
   }
-
-  let sparseRemaining = 0;
-  let missingBufferViews = 0;
-  for (const acc of accessors) {
-    if (acc.sparse) sparseRemaining++;
-    if (acc.bufferView === undefined || acc.bufferView === null) missingBufferViews++;
-  }
-
-  let missingInverseBindMatrices = 0;
-  for (const skin of skins) {
-    if (skin.inverseBindMatrices === undefined || skin.inverseBindMatrices === null) {
-      missingInverseBindMatrices++;
-    }
-  }
-
   return {
     meshes: meshes.length,
     skins: skins.length,
-    animations: animations.map((a, i) => ({
-      name: typeof a.name === "string" && a.name ? a.name : `Clip_${i}`,
-      channels: Array.isArray(a.channels) ? a.channels.length : 0,
-    })),
-    targetNames,
+    animations: animations.map((a, i) => a.name || `Clip_${i}`),
+    targetCount: names.size,
     hasSecondWeightSet,
-    sparseRemaining,
-    missingBufferViews,
-    missingInverseBindMatrices,
   };
 }

@@ -1,6 +1,7 @@
 import {
   Animator,
   AssetType,
+  BlinnPhongMaterial,
   BoundingBox,
   Color,
   DirectLight,
@@ -8,7 +9,6 @@ import {
   GLTFResource,
   MeshRenderer,
   ModelMesh,
-  Renderer,
   SkinnedMeshRenderer,
   Vector3,
   WebGLEngine,
@@ -18,10 +18,10 @@ import {
 export interface BlendShapeControl {
   name: string;
   applyWeight: (value: number) => void;
-  reset: () => void;
+  initialWeight: number;
 }
 
-export interface PreviewLoadReport {
+interface PreviewLoadReport {
   animations: string[];
   blendShapes: BlendShapeControl[];
   rendererCount: number;
@@ -29,11 +29,8 @@ export interface PreviewLoadReport {
 
 export class GalaceanPreview {
   private engine: WebGLEngine | null = null;
-  private cameraEntity: Entity | null = null;
   private camera: Camera | null = null;
-  private currentRoot: Entity | null = null;
-  private currentBlobUrl: string | null = null;
-  private loadSeq = 0;
+  private current: { resource: GLTFResource; blobUrl: string } | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
   // Spherical orbit camera state
@@ -47,13 +44,11 @@ export class GalaceanPreview {
   private readonly defaultPhi = 1.22;
 
   private activeAnimator: Animator | null = null;
-  private activeClip = "";
-  private isPlaying = true;
   private cleanupOrbit: (() => void) | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement) {}
 
-  async init(): Promise<void> {
+  private async init(): Promise<void> {
     if (this.engine) return;
     const engine = await WebGLEngine.create({
       canvas: this.canvas,
@@ -81,95 +76,70 @@ export class GalaceanPreview {
 
     const camEntity = root.createChild("PreviewCamera");
     const cam = camEntity.addComponent(Camera);
-    cam.nearClipPlane = 0.05;
-    cam.farClipPlane = 2000;
 
     this.engine = engine;
-    this.cameraEntity = camEntity;
     this.camera = cam;
     this.updateCameraTransform();
     this.attachOrbitControls();
 
     this.resizeObserver = new ResizeObserver(() => {
-      this.engine?.canvas.resizeByClientSize();
+      const oldAspect = cam.aspectRatio;
+      engine.canvas.resizeByClientSize();
+      if (this.current && oldAspect !== cam.aspectRatio) {
+        const ratio = this.fitFactor(cam.aspectRatio) / this.fitFactor(oldAspect);
+        this.defaultRadius *= ratio;
+        this.radius *= ratio;
+        this.updateCameraTransform();
+      }
     });
     this.resizeObserver.observe(this.canvas);
 
-    engine.run();
+    engine.pause();
   }
 
   async loadGLB(glbBytes: Uint8Array): Promise<PreviewLoadReport> {
     await this.init();
     const engine = this.engine!;
-    const seq = ++this.loadSeq;
-
-    const copy = new Uint8Array(glbBytes.byteLength);
-    copy.set(glbBytes);
-    const blobUrl = URL.createObjectURL(new Blob([copy], { type: "model/gltf-binary" }));
-
-    let resource: GLTFResource | null = null;
+    const blobUrl = URL.createObjectURL(new Blob([glbBytes as BlobPart], { type: "model/gltf-binary" }));
     try {
-      // Galacean 1.1.0-beta.17 checks file extension on URL to choose GLB vs JSON parser.
-      resource = await engine.resourceManager.load<GLTFResource>({
+      // Galacean 1.1 selects its binary parser by URL suffix.
+      const resource = await engine.resourceManager.load<GLTFResource>({
         url: `${blobUrl}#.glb`,
         type: AssetType.GLTF,
       });
-
-      if (seq !== this.loadSeq) {
-        resource.defaultSceneRoot?.destroy();
-        URL.revokeObjectURL(blobUrl);
-        throw new Error("Superseded by newer preview load");
-      }
-
-      this.clearCurrentModel();
-      this.currentBlobUrl = blobUrl;
-
-      const rootEntity = resource.defaultSceneRoot;
-      const sceneRoot = engine.sceneManager.activeScene.getRootEntity(0) ?? engine.sceneManager.activeScene.createRootEntity("PreviewScene");
-      sceneRoot.addChild(rootEntity);
-      this.currentRoot = rootEntity;
-
-      const rendererCount = this.frameCameraToModel(rootEntity);
-      const { animations, animator } = this.inspectAnimations(rootEntity);
-      this.activeAnimator = animator;
-      this.activeClip = animations[0] ?? "";
-      this.isPlaying = true;
-      if (this.activeAnimator && this.activeClip) {
-        this.activeAnimator.speed = 1;
-        this.activeAnimator.play(this.activeClip, 0, 0);
-      }
-
-      const blendShapes = this.inspectBlendShapes(rootEntity);
-      return {
-        animations,
-        blendShapes,
-        rendererCount,
-      };
+      this.current = { resource, blobUrl };
+      const root = resource.defaultSceneRoot;
+      engine.sceneManager.activeScene.addRootEntity(root);
+      const rendererCount = this.frameCameraToModel(root);
+      this.activeAnimator = root.getComponent(Animator);
+      const states = this.activeAnimator?.animatorController?.layers[0].stateMachine.states ?? [];
+      const animations = states.map((state) => state.name);
+      if (animations.length) this.playClip(animations[0]);
+      const blendShapes = this.inspectBlendShapes(root);
+      engine.resume();
+      return { animations, blendShapes, rendererCount };
     } catch (err) {
-      if (!this.currentBlobUrl || this.currentBlobUrl !== blobUrl) {
+      if (this.current) this.clear();
+      else {
         URL.revokeObjectURL(blobUrl);
+        engine.resourceManager.gc();
       }
       throw err;
     }
   }
 
   playClip(clipName: string): void {
-    if (!this.activeAnimator || !clipName) return;
-    this.activeClip = clipName;
-    this.isPlaying = true;
+    if (!this.activeAnimator) return;
     this.activeAnimator.speed = 1;
     this.activeAnimator.play(clipName, 0, 0);
   }
 
   setPaused(paused: boolean): void {
-    this.isPlaying = !paused;
-    if (this.activeAnimator) {
-      this.activeAnimator.speed = paused ? 0 : 1;
-    }
+    if (this.activeAnimator) this.activeAnimator.speed = paused ? 0 : 1;
   }
 
   getPaused(): boolean {
-    return !this.isPlaying;
+    return this.activeAnimator?.speed === 0;
   }
 
   resetCamera(): void {
@@ -181,83 +151,54 @@ export class GalaceanPreview {
   }
 
   dispose(): void {
-    this.clearCurrentModel();
+    this.clear();
     this.cleanupOrbit?.();
     this.cleanupOrbit = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.engine?.destroy();
+    this.camera = null;
     this.engine = null;
   }
 
-  private clearCurrentModel(): void {
+  clear(): void {
+    if (!this.current) return;
+    const { resource, blobUrl } = this.current;
+    this.current = null;
     this.activeAnimator = null;
-    this.activeClip = "";
-    if (this.currentRoot) {
-      this.currentRoot.destroy();
-      this.currentRoot = null;
-    }
-    this.engine?.resourceManager.gc();
-    if (this.currentBlobUrl) {
-      URL.revokeObjectURL(this.currentBlobUrl);
-      this.currentBlobUrl = null;
-    }
+    const engine = this.engine!;
+    engine.pause();
+    for (const root of resource.sceneRoots) root.destroy();
+    engine.resourceManager.gc();
+    URL.revokeObjectURL(blobUrl);
+    engine.update();
   }
 
-  private frameCameraToModel(rootEntity: Entity): number {
-    const renderers: Renderer[] = [];
-    rootEntity.getComponentsIncludeChildren(Renderer, renderers);
+  private fitFactor(aspect: number): number {
+    const halfFov = this.camera!.fieldOfView * Math.PI / 360;
+    const halfAngle = Math.atan(Math.tan(halfFov) * Math.min(1, aspect));
+    return 1.1 / Math.sin(halfAngle);
+  }
 
-    const bounds = new BoundingBox(new Vector3(-0.5, 0, -0.5), new Vector3(0.5, 1.5, 0.5));
-    let hasBounds = false;
-    for (const r of renderers) {
-      if (!(r instanceof MeshRenderer) && !(r instanceof SkinnedMeshRenderer)) {
-        continue;
-      }
-      const rb = r.bounds;
-      if (!Number.isFinite(rb.min.x) || !Number.isFinite(rb.max.x)) continue;
-      if (!hasBounds) {
-        bounds.min.copyFrom(rb.min);
-        bounds.max.copyFrom(rb.max);
-        hasBounds = true;
-      } else {
-        BoundingBox.merge(bounds, rb, bounds);
-      }
+  private frameCameraToModel(root: Entity): number {
+    const renderers: MeshRenderer[] = [];
+    root.getComponentsIncludeChildren(MeshRenderer, renderers);
+    if (!renderers.length) throw new Error("默认场景没有可预览的网格");
+
+    // The 1.1 loader caches a single BlinnPhongMaterial for primitives
+    // without a material. It reuses that instance even after scene GC.
+    for (const renderer of renderers) {
+      const material = renderer.getMaterial();
+      if (material instanceof BlinnPhongMaterial) material.isGCIgnored = true;
     }
-
-    const center = new Vector3();
+    const bounds = renderers[0].bounds.clone();
+    for (let i = 1; i < renderers.length; i++) BoundingBox.merge(bounds, renderers[i].bounds, bounds);
+    bounds.getCenter(this.defaultTarget);
     const extent = new Vector3();
-    bounds.getCenter(center);
     bounds.getExtent(extent);
-    const diag = Math.max(extent.length() * 2, 0.1);
-
-    this.defaultTarget.copyFrom(center);
-    this.defaultRadius = Math.max(diag * 1.45, 0.4);
-    if (this.camera) {
-      this.camera.nearClipPlane = Math.max(this.defaultRadius * 0.005, 0.01);
-      this.camera.farClipPlane = Math.max(this.defaultRadius * 80, 1000);
-    }
+    this.defaultRadius = (extent.length() || 1) * this.fitFactor(this.camera!.aspectRatio);
     this.resetCamera();
     return renderers.length;
-  }
-
-  private inspectAnimations(rootEntity: Entity): { animations: string[]; animator: Animator | null } {
-    const animators: Animator[] = [];
-    rootEntity.getComponentsIncludeChildren(Animator, animators);
-    const animator = animators[0] ?? null;
-    if (!animator?.animatorController) {
-      return { animations: [], animator };
-    }
-    const animations: string[] = [];
-    for (const layer of animator.animatorController.layers) {
-      const states = layer.stateMachine?.states ?? [];
-      for (const st of states) {
-        if (st.name && !animations.includes(st.name)) {
-          animations.push(st.name);
-        }
-      }
-    }
-    return { animations, animator };
   }
 
   private inspectBlendShapes(rootEntity: Entity): BlendShapeControl[] {
@@ -282,19 +223,12 @@ export class GalaceanPreview {
     for (const [name, targets] of grouped) {
       controls.push({
         name,
+        initialWeight: targets[0].renderer.blendShapeWeights[targets[0].index],
         applyWeight: (value: number) => {
           for (const item of targets) {
             const weights = item.renderer.blendShapeWeights;
             if (weights && item.index < weights.length) {
               weights[item.index] = value;
-            }
-          }
-        },
-        reset: () => {
-          for (const item of targets) {
-            const weights = item.renderer.blendShapeWeights;
-            if (weights && item.index < weights.length) {
-              weights[item.index] = 0;
             }
           }
         },
@@ -304,13 +238,15 @@ export class GalaceanPreview {
   }
 
   private updateCameraTransform(): void {
-    if (!this.cameraEntity) return;
+    if (!this.camera) return;
+    this.camera.nearClipPlane = this.radius * 0.005;
+    this.camera.farClipPlane = this.defaultRadius * 80;
     const sinPhi = Math.sin(this.phi);
     const x = this.target.x + this.radius * sinPhi * Math.sin(this.theta);
     const y = this.target.y + this.radius * Math.cos(this.phi);
     const z = this.target.z + this.radius * sinPhi * Math.cos(this.theta);
-    this.cameraEntity.transform.setPosition(x, y, z);
-    this.cameraEntity.transform.lookAt(this.target);
+    this.camera.entity.transform.setPosition(x, y, z);
+    this.camera.entity.transform.lookAt(this.target);
   }
 
   private attachOrbitControls(): void {
@@ -357,8 +293,8 @@ export class GalaceanPreview {
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const factor = Math.exp(e.deltaY * 0.0012);
-      const minR = Math.max(this.defaultRadius * 0.08, 0.05);
-      const maxR = Math.max(this.defaultRadius * 12, 50);
+      const minR = this.defaultRadius * 0.08;
+      const maxR = this.defaultRadius * 12;
       this.radius = Math.min(maxR, Math.max(minR, this.radius * factor));
       this.updateCameraTransform();
     };
