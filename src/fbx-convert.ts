@@ -117,10 +117,19 @@ export async function convertFBXBytes(
       warnings.push(`未附带外部贴图，已跳过: ${Array.from(missingTextureNames).join(", ")}`);
     }
 
+    // FBX units are centimeters by default. Keep conversion above the
+    // authored root so its translation and animated scale stay intact.
+    const metersPerUnit = (group.userData.unitScaleFactor ?? 1) / 100;
+    let root = group;
+    if (metersPerUnit !== 1) {
+      root = new THREE.Group();
+      root.scale.setScalar(metersPerUnit);
+      root.add(group);
+    }
     const exporter = new GLTFExporter();
-    const glbBuffer = await exporter.parseAsync(group, {
+    const glbBuffer = await exporter.parseAsync(root, {
       binary: true,
-      animations: group.animations ?? [],
+      animations: group.animations,
     });
 
     if (!(glbBuffer instanceof ArrayBuffer)) {
